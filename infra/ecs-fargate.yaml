@@ -1,0 +1,300 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Private ECS Fargate deployment for the Production Model Gateway
+
+Parameters:
+  ImageUri:
+    Type: String
+    Description: ECR image URI including tag
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  VpcCidr:
+    Type: String
+    Description: VPC CIDR allowed to reach the internal load balancer
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least two public subnets in different Availability Zones
+  DesiredCount:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 4
+  PrimaryProviderName:
+    Type: String
+    Default: mock
+    AllowedPattern: "[A-Za-z0-9_-]+"
+  PrimaryProviderUrl:
+    Type: String
+    Default: ""
+  PrimaryApiKeySecretArn:
+    Type: String
+    Default: ""
+    Description: Optional Secrets Manager ARN containing the provider API key as SecretString
+  FallbackProviderName:
+    Type: String
+    Default: ""
+  FallbackProviderUrl:
+    Type: String
+    Default: ""
+  FallbackApiKeySecretArn:
+    Type: String
+    Default: ""
+  PrimaryInputCostPer1M:
+    Type: String
+    Default: ""
+  PrimaryOutputCostPer1M:
+    Type: String
+    Default: ""
+  FallbackInputCostPer1M:
+    Type: String
+    Default: ""
+  FallbackOutputCostPer1M:
+    Type: String
+    Default: ""
+  LanguageRoutes:
+    Type: String
+    Default: ""
+    Description: Optional routes such as es:spanish,primary;ja:japanese,primary
+
+Conditions:
+  HasFallbackProvider: !Not [!Equals [!Ref FallbackProviderName, ""]]
+  HasPrimaryApiKey: !Not [!Equals [!Ref PrimaryApiKeySecretArn, ""]]
+  HasFallbackApiKey: !And
+    - !Condition HasFallbackProvider
+    - !Not [!Equals [!Ref FallbackApiKeySecretArn, ""]]
+  HasPrimaryInputCost: !Not [!Equals [!Ref PrimaryInputCostPer1M, ""]]
+  HasPrimaryOutputCost: !Not [!Equals [!Ref PrimaryOutputCostPer1M, ""]]
+  HasFallbackInputCost: !And
+    - !Condition HasFallbackProvider
+    - !Not [!Equals [!Ref FallbackInputCostPer1M, ""]]
+  HasFallbackOutputCost: !And
+    - !Condition HasFallbackProvider
+    - !Not [!Equals [!Ref FallbackOutputCostPer1M, ""]]
+
+Resources:
+  GatewayApiKey:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Gateway bearer token; clients retrieve it using AWS Secrets Manager
+      GenerateSecretString:
+        SecretStringTemplate: "{}"
+        GenerateStringKey: GATEWAY_API_KEY
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${AWS::StackName}/gateway"
+      RetentionInDays: 30
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+      Policies:
+        - PolicyName: ReadGatewaySecrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref GatewayApiKey
+                  - !If
+                    - HasPrimaryApiKey
+                    - !Ref PrimaryApiKeySecretArn
+                    - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:unused-primary"
+                  - !If
+                    - HasFallbackApiKey
+                    - !Ref FallbackApiKeySecretArn
+                    - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:unused-fallback"
+
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Internal access to the model gateway load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref VpcCidr
+
+  ServiceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow gateway traffic only from its internal load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          SourceSecurityGroupId: !GetAtt LoadBalancerSecurityGroup.GroupId
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internal
+      Type: application
+      Subnets: !Ref SubnetIds
+      SecurityGroups:
+        - !GetAtt LoadBalancerSecurityGroup.GroupId
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Port: 8000
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref VpcId
+      HealthCheckEnabled: true
+      HealthCheckPath: /health
+      Matcher:
+        HttpCode: "200"
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${AWS::StackName}-gateway"
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: gateway
+          Image: !Ref ImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8000
+              Protocol: tcp
+          Environment:
+            - Name: GATEWAY_HOST
+              Value: 0.0.0.0
+            - Name: GATEWAY_PORT
+              Value: "8000"
+            - Name: GATEWAY_PROVIDERS
+              Value: !If
+                - HasFallbackProvider
+                - !Sub "${PrimaryProviderName},${FallbackProviderName}"
+                - !Ref PrimaryProviderName
+            - Name: !Sub "GATEWAY_PROVIDER_${PrimaryProviderName}_URL"
+              Value: !Ref PrimaryProviderUrl
+            - !If
+              - HasPrimaryInputCost
+              - Name: !Sub "GATEWAY_PROVIDER_${PrimaryProviderName}_INPUT_COST_PER_1M"
+                Value: !Ref PrimaryInputCostPer1M
+              - !Ref AWS::NoValue
+            - !If
+              - HasPrimaryOutputCost
+              - Name: !Sub "GATEWAY_PROVIDER_${PrimaryProviderName}_OUTPUT_COST_PER_1M"
+                Value: !Ref PrimaryOutputCostPer1M
+              - !Ref AWS::NoValue
+            - Name: GATEWAY_LANGUAGE_ROUTES
+              Value: !Ref LanguageRoutes
+            - Name: GATEWAY_REQUIRE_API_KEY
+              Value: "true"
+            - Name: GATEWAY_CACHE_THRESHOLD
+              Value: "0.88"
+            - Name: GATEWAY_CACHE_TTL_SECONDS
+              Value: "3600"
+            - Name: GATEWAY_RETRIES
+              Value: "2"
+            - Name: GATEWAY_REQUEST_TIMEOUT_SECONDS
+              Value: "30"
+            - !If
+              - HasFallbackProvider
+              - Name: !Sub "GATEWAY_PROVIDER_${FallbackProviderName}_URL"
+                Value: !Ref FallbackProviderUrl
+              - !Ref AWS::NoValue
+            - !If
+              - HasFallbackInputCost
+              - Name: !Sub "GATEWAY_PROVIDER_${FallbackProviderName}_INPUT_COST_PER_1M"
+                Value: !Ref FallbackInputCostPer1M
+              - !Ref AWS::NoValue
+            - !If
+              - HasFallbackOutputCost
+              - Name: !Sub "GATEWAY_PROVIDER_${FallbackProviderName}_OUTPUT_COST_PER_1M"
+                Value: !Ref FallbackOutputCostPer1M
+              - !Ref AWS::NoValue
+          Secrets:
+            - Name: GATEWAY_API_KEY
+              ValueFrom: !Sub "${GatewayApiKey}:GATEWAY_API_KEY::"
+            - !If
+              - HasPrimaryApiKey
+              - Name: !Sub "GATEWAY_PROVIDER_${PrimaryProviderName}_API_KEY"
+                ValueFrom: !Ref PrimaryApiKeySecretArn
+              - !Ref AWS::NoValue
+            - !If
+              - HasFallbackApiKey
+              - Name: !Sub "GATEWAY_PROVIDER_${FallbackProviderName}_API_KEY"
+                ValueFrom: !Ref FallbackApiKeySecretArn
+              - !Ref AWS::NoValue
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: gateway
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 10
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - Listener
+    Properties:
+      Cluster: !Ref Cluster
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      TaskDefinition: !Ref TaskDefinition
+      HealthCheckGracePeriodSeconds: 60
+      LoadBalancers:
+        - ContainerName: gateway
+          ContainerPort: 8000
+          TargetGroupArn: !Ref TargetGroup
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          SecurityGroups:
+            - !GetAtt ServiceSecurityGroup.GroupId
+          Subnets: !Ref SubnetIds
+
+Outputs:
+  InternalLoadBalancerDnsName:
+    Description: Reachable only from within the VPC
+    Value: !GetAtt LoadBalancer.DNSName
+  GatewayApiKeySecretArn:
+    Description: Retrieve the bearer token from this secret using an authorized AWS identity
+    Value: !Ref GatewayApiKey
